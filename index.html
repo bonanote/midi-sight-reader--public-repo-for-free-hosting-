@@ -431,7 +431,6 @@ function drawSet(tempErrorIndex = -1){
         const gradedColor = getResultColor(noteResults[i]);
 
         if (gradedColor) {
-            // Already graded (Green = ahead/on-beat, Orange = behind, Red = wrong/missed)
             n.setStyle({fillStyle: gradedColor, strokeStyle: gradedColor});
         } else if (i === currentIndex) {
             if (pendingAdvance) {
@@ -439,11 +438,9 @@ function drawSet(tempErrorIndex = -1){
             } else if (tempErrorIndex === i) {
                 n.setStyle({fillStyle:'#ff0055',strokeStyle:'#ff0055'});
             } else {
-                // Active target note waiting to be played
                 n.setStyle({fillStyle:'#000000',strokeStyle:'#000000'});
             }
         } else {
-            // Upcoming unplayed note
             n.setStyle({fillStyle:'#4d88ff',strokeStyle:'#4d88ff'}); 
         }
         return n;
@@ -471,7 +468,6 @@ function startStrictMetronome() {
     currentBeatTimestamp = performance.now();
     nextBeatTimestamp = currentBeatTimestamp + beatDurationMs;
 
-    // Beat 0 triggers immediately
     playClick();
     if (enableSound) playNote(currentSet[currentIndex].pitch, 0.2, waveform);
     currentStartTime = currentBeatTimestamp;
@@ -482,7 +478,6 @@ function startStrictMetronome() {
             return;
         }
 
-        // 1. Check if the note we are leaving was never played -> mark Red (Missed)
         if (noteResults[currentIndex] === null) {
             const p = currentSet[currentIndex].pitch;
             noteResults[currentIndex] = 'error';
@@ -494,7 +489,6 @@ function startStrictMetronome() {
             updateLedger();
         }
 
-        // 2. Advance strictly on the metronome click
         currentIndex++;
         currentBeatTimestamp = performance.now();
         nextBeatTimestamp = currentBeatTimestamp + beatDurationMs;
@@ -507,7 +501,6 @@ function startStrictMetronome() {
             updateNoteNameDisplay();
             scrollToActiveNote();
         } else {
-            // Generate next set seamlessly without stopping the clock
             buildSetData();
             playClick();
             if (enableSound) playNote(currentSet[currentIndex].pitch, 0.2, waveform);
@@ -633,7 +626,6 @@ function generateNewSet(){
     }
 }
 
-// Used ONLY when Metronome is OFF
 function advanceToNextUnmetered() {
     pendingAdvance = true; 
     setTimeout(() => {
@@ -705,18 +697,16 @@ function onMIDIMessage(e){
     if (enableClick) {
         const now = performance.now();
         const beatDurationMs = (60 / bpm) * 1000;
-        const earlyLookaheadWindow = beatDurationMs * 0.40; // Up to 40% of a beat early counts for the NEXT note
+        const earlyLookaheadWindow = beatDurationMs * 0.40;
 
         let targetIdx = currentIndex;
-        let offsetFromBeat = now - currentBeatTimestamp; // Negative = ahead of beat, Positive = behind beat
+        let offsetFromBeat = now - currentBeatTimestamp;
 
-        // If current note is already graded AND we are close to the upcoming click, grade the NEXT note early (Green!)
         if (noteResults[currentIndex] !== null && (nextBeatTimestamp - now) <= earlyLookaheadWindow && (currentIndex + 1) < setSize) {
             targetIdx = currentIndex + 1;
-            offsetFromBeat = -(nextBeatTimestamp - now); // Negative value = ahead of next beat
+            offsetFromBeat = -(nextBeatTimestamp - now);
         }
 
-        // Ignore extra MIDI messages if this target note is already graded
         if (noteResults[targetIdx] !== null) return;
 
         const targetPitch = currentSet[targetIdx].pitch;
@@ -729,7 +719,6 @@ function onMIDIMessage(e){
             const errObj = wrongCounts.get(pitch);
             if (errObj) { errObj.count--; if (!errObj.count) wrongCounts.delete(pitch); }
 
-            // Grade Ahead/On-Beat (GREEN) vs. Behind Beat (ORANGE)
             if (offsetFromBeat <= ON_BEAT_GRACE_MS) {
                 noteResults[targetIdx] = 'ahead'; // GREEN
                 triggerContainerFlash('correct-flash');
@@ -743,8 +732,7 @@ function onMIDIMessage(e){
             drawSet();
             if (enableSound) playNote(pitch, 0.2, waveform, 0.3);
         } else {
-            // Wrong pitch played -> RED, but do NOT skip the metronome
-            noteResults[targetIdx] = 'error';
+            noteResults[targetIdx] = 'error'; // RED
             totalWrongs++;
             totalWrongsPerNote.set(targetPitch, (totalWrongsPerNote.get(targetPitch) || 0) + 1);
             if (!wrongCounts.has(targetPitch)) wrongCounts.set(targetPitch, {pitch:targetPitch, count:0, note:getNoteInfo(targetPitch).displayName.split('/')[0]});
@@ -804,7 +792,7 @@ function updateLedger(){
 }
 
 window.addEventListener('load',()=>{
-    if(!Vex){ document.getElementById('status').textContent='ERR: VEXFLOW MISSING'; return; }
+    if(!window.Vex){ document.getElementById('status').textContent='ERR: VEXFLOW MISSING'; return; }
     VF=Vex.Flow; document.getElementById('status').textContent='SYSTEM READY';
 
     ['minPitch','maxPitch','setSize','maxJump','nextSetDelay','bpm'].forEach(id=>document.getElementById(id).addEventListener('change',e=>{
