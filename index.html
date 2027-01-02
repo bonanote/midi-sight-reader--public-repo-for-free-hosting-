@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>MIDI Sight Reader – Custom Edition v4.1 (Strict)</title>
+<title>MIDI Sight Reader – Custom Edition v4.2 (Strict Clock)</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/vexflow/3.0.9/vexflow-min.js"></script>
 <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700&family=Exo+2:wght@400;700&display=swap" rel="stylesheet">
 <style>
@@ -12,6 +12,7 @@
         --panel-bg: rgba(10, 20, 40, 0.6);
         --neon-cyan: #00f2ff;
         --neon-green: #00ff99;
+        --neon-orange: #ff9900;
         --neon-red: #ff0055;
         --radius-main: 20px;
         --radius-sm: 12px;
@@ -158,10 +159,12 @@
         border: 2px solid #fff;
     }
     
-    .correct-flash { animation: flashGreen 0.3s ease-out; }
-    .wrong-flash { animation: flashRed 0.3s ease-out; }
-    @keyframes flashGreen { 0% { background-color: rgba(0, 255, 153, 0.4); } 100% { background-color: transparent; } }
-    @keyframes flashRed { 0% { background-color: rgba(255, 0, 85, 0.4); } 100% { background-color: transparent; } }
+    .correct-flash { animation: flashGreen 0.25s ease-out; }
+    .late-flash { animation: flashOrange 0.25s ease-out; }
+    .wrong-flash { animation: flashRed 0.25s ease-out; }
+    @keyframes flashGreen { 0% { background-color: rgba(0, 255, 153, 0.45); } 100% { background-color: transparent; } }
+    @keyframes flashOrange { 0% { background-color: rgba(255, 153, 0, 0.45); } 100% { background-color: transparent; } }
+    @keyframes flashRed { 0% { background-color: rgba(255, 0, 85, 0.45); } 100% { background-color: transparent; } }
 
     .button-row { display: flex; justify-content: center; gap: 20px; margin: 10px; }
 
@@ -299,6 +302,12 @@ let noteDisplays=new Map(), noteCorrects=new Map();
 let totalCorrect=0, totalWrongs=0, noteCount=0, totalTime=0;
 let currentStartTime, pendingAdvance=false;
 
+// Strict Metronome Clock State
+let metronomeInterval = null;
+let currentBeatTimestamp = 0;
+let nextBeatTimestamp = 0;
+let noteResults = []; // 'ahead' (green), 'behind' (orange), 'error' (red), or null
+
 // Settings
 let minPitch=53, maxPitch=88, setSize=20, maxJump=5;
 let nextSetDelay=200; 
@@ -310,6 +319,7 @@ const BIAS_FACTOR=3;
 const IN_SCALE_BONUS=5;
 const scaleSemis=[0,2,4,6,7,9,11];
 const NOTE_WIDTH_PX = 40; 
+const ON_BEAT_GRACE_MS = 45;
 
 const gMajorSpelling={
     0:{b:'c',a:null,d:'C'}, 1:{b:'c',a:'#',d:'C#'}, 2:{b:'d',a:null,d:'D'},
@@ -345,9 +355,7 @@ function getBoundaryBoost(pitch, allowedList) {
     const maxA = allowedList[allowedList.length - 1];
     const distFromEdge = Math.min(pitch - minA, maxA - pitch);
     if (distFromEdge >= maxJump) return 1.0;
-    // Interior notes have ~2*maxJump reachable neighbors; edge notes have ~maxJump + distFromEdge
     const reachRatio = (2 * maxJump) / Math.max(1, maxJump + distFromEdge);
-    // Extra slight boost on exact endpoints (dist 0-1) to overcome single-sided transitions
     const endpointMultiplier = distFromEdge === 0 ? 1.55 : (distFromEdge === 1 ? 1.25 : 1.0);
     return reachRatio * endpointMultiplier;
 }
@@ -382,7 +390,15 @@ function scrollToActiveNote() {
     container.scrollTo({ left: Math.max(0, targetX), behavior: 'smooth' });
 }
 
+function getResultColor(res) {
+    if (res === 'ahead') return '#00cc7a';
+    if (res === 'behind') return '#ff8800';
+    if (res === 'error') return '#ff0055';
+    return null;
+}
+
 function drawSet(tempErrorIndex = -1){
+    if(!VF && window.Vex) VF = window.Vex.Flow;
     if(!VF||!currentSet.length) return;
     const div=document.getElementById('staff'); div.innerHTML='';
     
@@ -402,8 +418,10 @@ function drawSet(tempErrorIndex = -1){
         const n=new VF.StaveNote({clef:'treble',keys:[it.noteInfo.baseKey],duration:'q'});
         if(it.noteInfo.accidental) n.addAccidental(0,new VF.Accidental(it.noteInfo.accidental));
         
-        if(i < currentIndex) {
-            n.setStyle({fillStyle:'#00994d',strokeStyle:'#00994d'}); 
+        const gradedColor = getResultColor(noteResults[i]);
+
+        if (gradedColor) {
+            n.setStyle({fillStyle: gradedColor, strokeStyle: gradedColor});
         } else if (i === currentIndex) {
             if (pendingAdvance) {
                 n.setStyle({fillStyle:'#00994d',strokeStyle:'#00994d'});
@@ -422,6 +440,66 @@ function drawSet(tempErrorIndex = -1){
     notes.forEach(n=>voice.addTickable(n));
     new VF.Formatter().joinVoices([voice]).format([voice],totalW);
     voice.draw(ctx,stave);
+}
+
+// --- STRICT METRONOME ENGINE (ADVANCES STRICTLY ON THE CLOCK, NEVER SKIPPED BY PLAYING EARLY) ---
+function stopStrictMetronome() {
+    if (metronomeInterval) {
+        clearInterval(metronomeInterval);
+        metronomeInterval = null;
+    }
+}
+
+function startStrictMetronome() {
+    stopStrictMetronome();
+    if (!enableClick || !isRunning || !currentSet.length) return;
+
+    const beatDurationMs = (60 / bpm) * 1000;
+    currentBeatTimestamp = performance.now();
+    nextBeatTimestamp = currentBeatTimestamp + beatDurationMs;
+
+    playClick();
+    if (enableSound) playNote(currentSet[currentIndex].pitch, 0.2, waveform);
+    currentStartTime = currentBeatTimestamp;
+
+    metronomeInterval = setInterval(() => {
+        if (!isRunning || !enableClick) {
+            stopStrictMetronome();
+            return;
+        }
+
+        // If current note was never played before the next tick arrives -> mark Red (Missed)
+        if (noteResults[currentIndex] === null) {
+            const p = currentSet[currentIndex].pitch;
+            noteResults[currentIndex] = 'error';
+            totalWrongs++;
+            totalWrongsPerNote.set(p, (totalWrongsPerNote.get(p) || 0) + 1);
+            if (!wrongCounts.has(p)) wrongCounts.set(p, {pitch:p, count:0, note:getNoteInfo(p).displayName.split('/')[0]});
+            wrongCounts.get(p).count++;
+            updateStats();
+            updateLedger();
+        }
+
+        currentIndex++;
+        currentBeatTimestamp = performance.now();
+        nextBeatTimestamp = currentBeatTimestamp + beatDurationMs;
+        currentStartTime = currentBeatTimestamp;
+
+        if (currentIndex < setSize) {
+            playClick();
+            if (enableSound) playNote(currentSet[currentIndex].pitch, 0.2, waveform);
+            drawSet();
+            updateNoteNameDisplay();
+            scrollToActiveNote();
+        } else {
+            buildSetData();
+            playClick();
+            if (enableSound) playNote(currentSet[currentIndex].pitch, 0.2, waveform);
+            drawSet();
+            updateNoteNameDisplay();
+            scrollToActiveNote();
+        }
+    }, beatDurationMs);
 }
 
 function parseCustomNotes(str) {
@@ -450,8 +528,10 @@ function parseCustomNotes(str) {
     return rules.length > 0 ? rules : null;
 }
 
-function generateNewSet(){
-    currentSet=[]; 
+function buildSetData() {
+    currentSet = [];
+    noteResults = new Array(setSize).fill(null);
+
     const customTxt = document.getElementById('customNotes').value.trim();
     let allowed = [];
     let usingCustom = false;
@@ -462,7 +542,7 @@ function generateNewSet(){
 
         if (!customRules) {
             document.getElementById('status').textContent='ERR: INVALID CUSTOM SYNTAX';
-            return;
+            return false;
         }
 
         customRules.forEach(r => {
@@ -484,8 +564,8 @@ function generateNewSet(){
         for(let p=minPitch;p<=maxPitch;p++) if(allowedSemis.includes(p%12)) allowed.push(p);
     }
 
-    if(!allowed.length){ document.getElementById('status').textContent='ERR: NO NOTES IN RANGE'; return; }
-    else document.getElementById('status').textContent='SYSTEM: READY';
+    if(!allowed.length){ document.getElementById('status').textContent='ERR: NO NOTES IN RANGE'; return false; }
+    else document.getElementById('status').textContent='CONNECTED';
 
     const firstW=allowed.map(p=>(1+(wrongCounts.get(p)?.count||0)*BIAS_FACTOR+(mode==='g-major'&&scaleSemis.includes(p%12)?IN_SCALE_BONUS:0))*getBoundaryBoost(p, allowed));
     let p=weightedRandom(allowed,firstW);
@@ -517,15 +597,24 @@ function generateNewSet(){
     }
 
     currentSet.forEach(it=>noteDisplays.set(it.pitch,(noteDisplays.get(it.pitch)||0)+1));
-    currentIndex=0; 
+    currentIndex = 0; 
     pendingAdvance = false;
+    return true;
+}
+
+function generateNewSet(){
+    if (!buildSetData()) return;
     drawSet(); 
     updateNoteNameDisplay(); 
     scrollToActiveNote();
     
-    if(enableSound) playNote(currentSet[currentIndex].pitch, 0.2, waveform);
-    if(enableClick) playClick();
-    currentStartTime = Date.now();
+    if (enableClick) {
+        startStrictMetronome();
+    } else {
+        stopStrictMetronome();
+        if(enableSound) playNote(currentSet[currentIndex].pitch, 0.2, waveform);
+        currentStartTime = Date.now();
+    }
 }
 
 function advanceToNext() {
@@ -538,7 +627,6 @@ function advanceToNext() {
             updateNoteNameDisplay();
             scrollToActiveNote();
             if(enableSound) playNote(currentSet[currentIndex].pitch, 0.2, waveform);
-            if(enableClick) playClick();
             currentStartTime = Date.now();
         } else {
             generateNewSet();
@@ -587,6 +675,72 @@ function updateNoteNameDisplay(){
 function onMIDIMessage(e){
     const [sb,pitch,vel]=e.data; const cmd=sb&0xF0;
     if(!(cmd===0x90 && vel>0 && currentSet.length && currentIndex < setSize)) return;
+
+    // --- MODE A: STRICT METRONOME MODE (CLOCK NEVER SKIPS) ---
+    if (enableClick) {
+        const now = performance.now();
+        const beatDurationMs = (60 / bpm) * 1000;
+        const earlyLookaheadWindow = beatDurationMs * 0.40;
+
+        let targetIdx = currentIndex;
+        let offsetFromBeat = now - currentBeatTimestamp;
+
+        if (noteResults[currentIndex] !== null && (nextBeatTimestamp - now) <= earlyLookaheadWindow && (currentIndex + 1) < setSize) {
+            targetIdx = currentIndex + 1;
+            offsetFromBeat = -(nextBeatTimestamp - now);
+        }
+
+        if (noteResults[targetIdx] !== null) return;
+
+        const targetPitch = currentSet[targetIdx].pitch;
+        const sc = document.getElementById('staffContainer');
+
+        if (pitch === targetPitch) {
+            totalTime += Math.abs(offsetFromBeat);
+            noteCount++;
+            totalCorrect++;
+            noteCorrects.set(pitch, (noteCorrects.get(pitch) || 0) + 1);
+            const errObj = wrongCounts.get(pitch);
+            if (errObj) { errObj.count--; if (!errObj.count) wrongCounts.delete(pitch); }
+
+            sc.classList.remove('correct-flash', 'late-flash', 'wrong-flash');
+            void sc.offsetWidth;
+
+            if (offsetFromBeat <= ON_BEAT_GRACE_MS) {
+                noteResults[targetIdx] = 'ahead'; // GREEN
+                sc.classList.add('correct-flash');
+                setTimeout(() => sc.classList.remove('correct-flash'), 250);
+            } else {
+                noteResults[targetIdx] = 'behind'; // ORANGE
+                sc.classList.add('late-flash');
+                setTimeout(() => sc.classList.remove('late-flash'), 250);
+            }
+
+            updateStats();
+            updateTimer();
+            drawSet();
+            if (enableSound) playNote(pitch, 0.2, waveform, 0.3);
+        } else {
+            noteResults[targetIdx] = 'error'; // RED
+            totalWrongs++;
+            totalWrongsPerNote.set(targetPitch, (totalWrongsPerNote.get(targetPitch) || 0) + 1);
+            if (!wrongCounts.has(targetPitch)) wrongCounts.set(targetPitch, {pitch:targetPitch, count:0, note:getNoteInfo(targetPitch).displayName.split('/')[0]});
+            wrongCounts.get(targetPitch).count++;
+
+            sc.classList.remove('correct-flash', 'late-flash', 'wrong-flash');
+            void sc.offsetWidth;
+            sc.classList.add('wrong-flash');
+            setTimeout(() => sc.classList.remove('wrong-flash'), 250);
+
+            updateStats();
+            updateLedger();
+            drawSet();
+            if (enableSound) playNote(pitch, 0.2, 'sawtooth', 0.3);
+        }
+        return;
+    }
+
+    // --- MODE B: UN-METERED MODE (METRONOME OFF) ---
     if(pendingAdvance) return;
 
     const targetPitch = currentSet[currentIndex].pitch;
@@ -671,7 +825,13 @@ window.addEventListener('load',()=>{
     document.getElementById('enableSound').addEventListener('change',e=>enableSound=e.target.checked);
     document.getElementById('enableClick').addEventListener('change',e=>{
         enableClick=e.target.checked;
-        if(enableClick) initAudio();
+        if(enableClick) {
+            initAudio();
+            if(isRunning) startStrictMetronome();
+        } else {
+            stopStrictMetronome();
+            currentStartTime = Date.now();
+        }
     });
     document.getElementById('useSharps').addEventListener('change',e=>{useSharps=e.target.checked;if(isRunning)generateNewSet();});
     document.getElementById('useFlats').addEventListener('change',e=>{useFlats=e.target.checked;if(isRunning)generateNewSet();});
